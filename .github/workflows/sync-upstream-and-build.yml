@@ -1,4 +1,4 @@
-name: Sync upstream & build ad-free
+name: Sync upstream & release macOS ad-free
 
 on:
   schedule:
@@ -7,57 +7,79 @@ on:
   workflow_dispatch:
     inputs:
       force_build:
-        description: "Force patch & build even if upstream unchanged"
+        description: "Force rebuild & republish even if latest tag already released"
         type: boolean
         default: true
 
 permissions:
   contents: write
-  actions: write
 
 concurrency:
-  group: sync-upstream-and-build
+  group: sync-upstream-and-release-macos
   cancel-in-progress: false
 
 jobs:
-  sync-and-patch:
+  check-upstream:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
     steps:
-      - name: Checkout fork
-        uses: actions/checkout@v4
-        with:
-          ref: main
-          fetch-depth: 0
-
-      - name: Sync with upstream and apply ad-removal patch
-        id: sync
+      - name: Check latest official release tag
+        id: check
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           FORCE_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.force_build || false }}
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          TAG="$(curl -fsSL https://api.github.com/repos/BigPizzaV3/CodexPlusPlus/releases/latest | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])")"
+          VERSION="${TAG#v}"
+          VERSION="${VERSION#V}"
+          echo "Latest official tag: $TAG (version: $VERSION)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-          git remote add upstream https://github.com/BigPizzaV3/CodexPlusPlus.git
-          git fetch upstream main
-
-          UPSTREAM_SHA="$(git rev-parse upstream/main)"
-          MARKER_FILE=".ad-free-upstream-sha"
-          LAST_SHA="$(cat "$MARKER_FILE" 2>/dev/null || true)"
-
-          if [ "$FORCE_BUILD" != "true" ] && [ "$LAST_SHA" = "$UPSTREAM_SHA" ]; then
-            echo "Already synced to upstream $UPSTREAM_SHA"
-            echo "should_build=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          if [ "$FORCE_BUILD" != "true" ]; then
+            if gh release view "$TAG" --repo "$REPO" --json isDraft -q '.isDraft' 2>/dev/null | grep -qx 'false'; then
+              echo "Release $TAG already published on $REPO."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
 
-          git checkout -B sync-tmp "$UPSTREAM_SHA"
-          git checkout main -- .github/workflows/sync-upstream-and-build.yml
+  build-and-release-macos:
+    name: Build & release macOS DMG (${{ needs.check-upstream.outputs.tag }})
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      TAG: ${{ needs.check-upstream.outputs.tag }}
+      VERSION: ${{ needs.check-upstream.outputs.version }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout upstream tag
+        uses: actions/checkout@v4
+        with:
+          repository: BigPizzaV3/CodexPlusPlus
+          ref: ${{ needs.check-upstream.outputs.tag }}
+          fetch-depth: 0
 
+      - name: Apply ad-removal & updater-redirect patch
+        run: |
+          set -euo pipefail
           python3 - <<'PY'
+          import os
           from pathlib import Path
 
+          repo = os.environ["REPO"]
+
+          # 1) Disable Rust ad list fetch
           ads_rs = Path("crates/codex-plus-core/src/ads.rs")
           text = ads_rs.read_text(encoding="utf-8")
           old_rs = "pub async fn fetch_ad_list() -> anyhow::Result<Value> {\n    fetch_ad_list_from_urls(&DEFAULT_AD_LIST_URLS).await\n}"
@@ -65,6 +87,7 @@ jobs:
           assert old_rs in text, "fetch_ad_list pattern not found in ads.rs"
           ads_rs.write_text(text.replace(old_rs, new_rs, 1), encoding="utf-8")
 
+          # 2) Disable injected JS direct ad fetch
           for js_path in [
               Path("assets/inject/renderer-inject/40-backend-settings.js"),
               Path("assets/inject/renderer-inject.js"),
@@ -76,17 +99,116 @@ jobs:
               new_js = "async function directFetchCodexPlusAds() {\n    return { version: 1, ads: [] };\n"
               assert old_js in js, f"directFetchCodexPlusAds pattern not found in {js_path}"
               js_path.write_text(js.replace(old_js, new_js, 1), encoding="utf-8")
-          print("Ad-removal patch applied cleanly.")
+
+          # 3) Redirect in-app updater to this fork
+          upd_rs = Path("crates/codex-plus-core/src/update.rs")
+          utext = upd_rs.read_text(encoding="utf-8")
+          old_repo = 'pub const DEFAULT_REPOSITORY: &str = "BigPizzaV3/CodexPlusPlus";'
+          old_latest = f'https://github.com/BigPizzaV3/CodexPlusPlus/releases/latest/download/latest.json'
+          old_api = f'https://api.github.com/repos/BigPizzaV3/CodexPlusPlus/releases?per_page=15'
+          assert old_repo in utext, "DEFAULT_REPOSITORY not found in update.rs"
+          assert old_latest in utext, "DEFAULT_LATEST_JSON_URL not found in update.rs"
+          assert old_api in utext, "DEFAULT_RELEASES_API_URL not found in update.rs"
+          utext = (
+              utext
+              .replace(old_repo, f'pub const DEFAULT_REPOSITORY: &str = "{repo}";', 1)
+              .replace(old_latest, f'https://github.com/{repo}/releases/latest/download/latest.json', 1)
+              .replace(old_api, f'https://api.github.com/repos/{repo}/releases?per_page=15', 1)
+          )
+          upd_rs.write_text(utext, encoding="utf-8")
+          print(f"Patches applied cleanly for {repo}.")
           PY
 
-          echo "$UPSTREAM_SHA" > "$MARKER_FILE"
-          git add -A
-          git commit -m "chore: sync upstream (${UPSTREAM_SHA:0:7}) and remove ads/sponsors"
-          git push origin sync-tmp:main --force-with-lease
-          echo "should_build=true" >> "$GITHUB_OUTPUT"
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
-      - name: Trigger cloud build (PR build artifacts)
-        if: steps.sync.outputs.should_build == 'true'
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-release
+
+      - name: Install frontend dependencies
+        working-directory: apps/codex-plus-manager
+        run: npm ci
+
+      - name: Build frontend
+        working-directory: apps/codex-plus-manager
+        run: npm run vite:build
+
+      - name: Prepare sherpa-onnx prebuilt cache
+        shell: bash
+        run: |
+          node scripts/prepare-sherpa-cache.mjs
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            cargo clean --release --package sherpa-onnx-sys --target "$target" || true
+          done
+
+      - name: Build universal macOS DMG
+        run: bash scripts/installer/macos/build-universal.sh "$VERSION"
+
+      - name: Generate SHA256SUMS.txt and latest.json
+        run: |
+          set -euo pipefail
+          DMG_NAME="CodexPlusPlus-${VERSION}-macos-universal.dmg"
+          cp "dist/macos/${DMG_NAME}" "./${DMG_NAME}"
+          shasum -a 256 "$DMG_NAME" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          node - <<'NODE'
+          const fs = require("fs");
+          const repo = process.env.REPO;
+          const tag = process.env.TAG;
+          const version = process.env.VERSION;
+          const dmgName = `CodexPlusPlus-${version}-macos-universal.dmg`;
+          const shaLine = fs.readFileSync("SHA256SUMS.txt", "utf8").trim();
+          const sha256 = shaLine.split(/\s+/)[0].toLowerCase();
+          const baseUrl = `https://github.com/${repo}/releases/download/${tag}`;
+          const payload = {
+            version: `v${version}`,
+            prerelease: version.includes("-"),
+            url: `https://github.com/${repo}/releases/tag/${tag}`,
+            body: `Ad-free macOS build synced from BigPizzaV3/CodexPlusPlus ${tag}.\nIn-app updates follow ${repo}.`,
+            assets: [
+              {
+                name: dmgName,
+                url: `${baseUrl}/${encodeURIComponent(dmgName)}`,
+                sha256
+              }
+            ]
+          };
+          fs.writeFileSync("latest.json", `${JSON.stringify(payload, null, 2)}\n`);
+          NODE
+          cat latest.json
+
+      - name: Push patched tag and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run pr-build.yml --repo "${{ github.repository }}" --ref main
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          git add -A
+          git commit -m "chore: ad-free + fork updater patch for ${TAG}"
+          git tag -f "$TAG"
+          git push origin "refs/tags/${TAG}" --force
+
+          DMG_NAME="CodexPlusPlus-${VERSION}-macos-universal.dmg"
+          NOTES="Ad-free macOS build synced from \`BigPizzaV3/CodexPlusPlus@${TAG}\`.\n\n- Remote sponsor/ad fetching disabled (Rust + renderer inject)\n- In-app updater redirected to \`${REPO}\`"
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG_NAME" SHA256SUMS.txt latest.json --clobber --repo "$REPO"
+            gh release edit "$TAG" --repo "$REPO" --latest --notes "$(printf '%b' "$NOTES")"
+          else
+            gh release create "$TAG" "$DMG_NAME" SHA256SUMS.txt latest.json \
+              --repo "$REPO" \
+              --target "$TAG" \
+              --title "Codex++ ${TAG} (Ad-Free macOS)" \
+              --notes "$(printf '%b' "$NOTES")" \
+              --latest
+          fi
