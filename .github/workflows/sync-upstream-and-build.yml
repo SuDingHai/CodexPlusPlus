@@ -1,0 +1,92 @@
+name: Sync upstream & build ad-free
+
+on:
+  schedule:
+    # Daily at 04:15 UTC (12:15 CST)
+    - cron: "15 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "Force patch & build even if upstream unchanged"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream-and-build
+  cancel-in-progress: false
+
+jobs:
+  sync-and-patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Sync with upstream and apply ad-removal patch
+        id: sync
+        env:
+          FORCE_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.force_build || false }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/BigPizzaV3/CodexPlusPlus.git
+          git fetch upstream main
+
+          UPSTREAM_SHA="$(git rev-parse upstream/main)"
+          MARKER_FILE=".ad-free-upstream-sha"
+          LAST_SHA="$(cat "$MARKER_FILE" 2>/dev/null || true)"
+
+          if [ "$FORCE_BUILD" != "true" ] && [ "$LAST_SHA" = "$UPSTREAM_SHA" ]; then
+            echo "Already synced to upstream $UPSTREAM_SHA"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git checkout -B sync-tmp "$UPSTREAM_SHA"
+          git checkout main -- .github/workflows/sync-upstream-and-build.yml
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          ads_rs = Path("crates/codex-plus-core/src/ads.rs")
+          text = ads_rs.read_text(encoding="utf-8")
+          old_rs = "pub async fn fetch_ad_list() -> anyhow::Result<Value> {\n    fetch_ad_list_from_urls(&DEFAULT_AD_LIST_URLS).await\n}"
+          new_rs = 'pub async fn fetch_ad_list() -> anyhow::Result<Value> {\n    Ok(json!({ "version": 1, "ads": [] }))\n}'
+          assert old_rs in text, "fetch_ad_list pattern not found in ads.rs"
+          ads_rs.write_text(text.replace(old_rs, new_rs, 1), encoding="utf-8")
+
+          for js_path in [
+              Path("assets/inject/renderer-inject/40-backend-settings.js"),
+              Path("assets/inject/renderer-inject.js"),
+          ]:
+              if not js_path.exists():
+                  continue
+              js = js_path.read_text(encoding="utf-8")
+              old_js = "async function directFetchCodexPlusAds() {\n"
+              new_js = "async function directFetchCodexPlusAds() {\n    return { version: 1, ads: [] };\n"
+              assert old_js in js, f"directFetchCodexPlusAds pattern not found in {js_path}"
+              js_path.write_text(js.replace(old_js, new_js, 1), encoding="utf-8")
+          print("Ad-removal patch applied cleanly.")
+          PY
+
+          echo "$UPSTREAM_SHA" > "$MARKER_FILE"
+          git add -A
+          git commit -m "chore: sync upstream (${UPSTREAM_SHA:0:7}) and remove ads/sponsors"
+          git push origin sync-tmp:main --force-with-lease
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger cloud build (PR build artifacts)
+        if: steps.sync.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pr-build.yml --repo "${{ github.repository }}" --ref main
