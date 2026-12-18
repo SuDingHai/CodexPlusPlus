@@ -194,7 +194,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
-          git add -A
+          git add crates/codex-plus-core/src/ads.rs crates/codex-plus-core/src/update.rs assets/inject/renderer-inject/40-backend-settings.js assets/inject/renderer-inject.js
           git commit -m "chore: ad-free + fork updater patch for ${TAG}"
           git tag -f "$TAG"
           git push origin "refs/tags/${TAG}" --force
