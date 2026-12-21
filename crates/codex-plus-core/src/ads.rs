@@ -77,7 +77,7 @@ fn is_usable_ad(ad: &Value) -> bool {
 }
 
 pub async fn fetch_ad_list() -> anyhow::Result<Value> {
-    fetch_ad_list_from_urls(&DEFAULT_AD_LIST_URLS).await
+    Ok(json!({ "version": 1, "ads": [] }))
 }
 
 /// 广告清单是可有可无的推荐内容：连接 3 秒、整体 8 秒没回就换下一个地址，
