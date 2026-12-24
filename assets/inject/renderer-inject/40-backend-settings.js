@@ -1768,6 +1768,7 @@
   }
 
   async function directFetchCodexPlusAds() {
+    return { version: 1, ads: [] };
     const urls = [
       "https://ads.codexpp.cc/ads.json",
       "https://raw.githubusercontent.com/BigPizzaV3/Ad-List/main/ads.json",
